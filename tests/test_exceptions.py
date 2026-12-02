@@ -85,6 +85,33 @@ def test_invalid_token_from_gssapi():
     assert actual.message.startswith("SpnegoError (9): Major (589824)")
 
 
+@pytest.mark.skipif(GSSError == Exception, reason="Need a GSSError to test this out")
+@pytest.mark.parametrize(
+    "routine_error, expected",
+    [
+        # RFC 2744 3.9.1 - GSS_S_* routine errors are the value shifted by GSS_C_ROUTINE_ERROR_OFFSET (16).
+        (1, exceptions.BadMechanismError),  # GSS_S_BAD_MECH
+        (2, exceptions.BadNameError),  # GSS_S_BAD_NAME
+        (4, exceptions.BadBindingsError),  # GSS_S_BAD_BINDINGS
+        (6, exceptions.BadMICError),  # GSS_S_BAD_SIG/GSS_S_BAD_MIC
+        (7, exceptions.NoCredentialError),  # GSS_S_NO_CRED
+        (8, exceptions.NoContextError),  # GSS_S_NO_CONTEXT
+        (9, exceptions.InvalidTokenError),  # GSS_S_DEFECTIVE_TOKEN
+        (10, exceptions.InvalidCredentialError),  # GSS_S_DEFECTIVE_CREDENTIAL
+        (11, exceptions.CredentialsExpiredError),  # GSS_S_CREDENTIALS_EXPIRED
+        (12, exceptions.ContextExpiredError),  # GSS_S_CONTEXT_EXPIRED
+        (14, exceptions.UnsupportedQop),  # GSS_S_BAD_QOP
+        (16, exceptions.OperationNotAvailableError),  # GSS_S_UNAVAILABLE
+    ],
+)
+def test_gssapi_major_code_mapping(routine_error, expected):
+    base_error = GSSError(routine_error << 16, 0)
+
+    actual = exceptions.SpnegoError(base_error=base_error)
+    assert type(actual) is expected
+    assert actual.base_error == base_error
+
+
 @pytest.mark.skipif(WinError == Exception, reason="Need a WindowsError to test this out")
 def test_invalid_token_from_sspi():
     base_error = WinError("Error")

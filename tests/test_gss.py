@@ -3,10 +3,12 @@
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
 import collections
+import gc
 import re
 import typing
 
 import pytest
+from pytest_mock import MockerFixture
 
 import spnego
 import spnego._gss
@@ -194,3 +196,77 @@ def test_encode_password(
 ) -> None:
     actual = spnego._gss._encode_kerb_password(value)
     assert actual == expected
+
+
+def _track_kinit_ccaches(mocker: MockerFixture) -> typing.List[typing.Tuple[typing.Any, typing.Any]]:
+    """Records the context and MEMORY ccache objects _kinit creates.
+
+    The ccache objects are checked directly rather than resolving them by name. Resolving the name of a destroyed
+    MEMORY ccache creates a new empty cache with that name and Heimdal reuses the names of destroyed caches as they are
+    based on the address of the cache structure.
+    """
+    krb5 = spnego._gss.krb5
+    real_cc_new_unique = krb5.cc_new_unique
+    ccaches: typing.List[typing.Tuple[typing.Any, typing.Any]] = []
+
+    def cc_new_unique(ctx: typing.Any, cache_type: bytes) -> typing.Any:
+        ccache = real_cc_new_unique(ctx, cache_type)
+        ccaches.append((ctx, ccache))
+        return ccache
+
+    mocker.patch.object(krb5, "cc_new_unique", side_effect=cc_new_unique)
+    return ccaches
+
+
+def _ccache_alive(ctx: typing.Any, ccache: typing.Any) -> bool:
+    # pykrb5 clears the handle once cc_destroy has been called on it.
+    if ccache.addr is None:
+        return False
+
+    spnego._gss.krb5.cc_get_principal(ctx, ccache)
+    return True
+
+
+@pytest.mark.parametrize("use_keytab", [False, True])
+def test_gssapi_kinit_ccache_destroyed(use_keytab: bool, kerb_realm: KerberosRealm, mocker: MockerFixture) -> None:
+    if kerb_realm.provider != "gssapi":
+        pytest.skip("Test requires the GSSAPI provider")
+
+    ccaches = _track_kinit_ccaches(mocker)
+
+    if use_keytab:
+        c = kerb_realm.client(spnego.KerberosKeytab(keytab=kerb_realm.client_keytab, principal=kerb_realm.username))
+    else:
+        c = kerb_realm.client(kerb_realm.username, kerb_realm.password)
+
+    assert len(ccaches) == 1
+    assert _ccache_alive(*ccaches[0])
+
+    # The new context shares the credential so the ccache must stay alive while it is referenced.
+    c_new = c.new_context()
+    del c
+    gc.collect()
+    assert _ccache_alive(*ccaches[0])
+
+    s = kerb_realm.server()
+    c_new.step(s.step(c_new.step()))
+    assert c_new.complete
+    assert s.complete
+
+    del c_new
+    gc.collect()
+    assert not _ccache_alive(*ccaches[0])
+
+
+def test_gssapi_kinit_ccache_destroyed_on_failure(kerb_realm: KerberosRealm, mocker: MockerFixture) -> None:
+    if kerb_realm.provider != "gssapi":
+        pytest.skip("Test requires the GSSAPI provider")
+
+    ccaches = _track_kinit_ccaches(mocker)
+    mocker.patch.object(spnego._gss, "_gss_acquire_cred_from_ccache", side_effect=RuntimeError("acquire failed"))
+
+    with pytest.raises(RuntimeError, match="acquire failed"):
+        kerb_realm.client(kerb_realm.username, kerb_realm.password)
+
+    assert len(ccaches) == 1
+    assert not _ccache_alive(*ccaches[0])
