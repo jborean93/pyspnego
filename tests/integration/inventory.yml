@@ -6,15 +6,15 @@ all:
           hosts:
             DC01:
               ansible_host: 192.168.65.10
-              vagrant_box: jborean93/WindowsServer2022
+              vagrant_box: jborean93/WindowsServer2025
         win_children:
           hosts:
             TESTWIN:
               ansible_host: 192.168.65.11
-              vagrant_box: jborean93/WindowsServer2016
+              vagrant_box: jborean93/WindowsServer2025
             SERVER2022:
               ansible_host: 192.168.65.12
-              vagrant_box: jborean93/WindowsServer2022
+              vagrant_box: jborean93/WindowsServer2025
       vars:
         ansible_connection: psrp
         ansible_port: 5985

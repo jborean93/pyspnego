@@ -3,6 +3,7 @@
 ## 0.13.0 - TBD
 
 * Treat an installed GSSAPI provider with a missing native runtime as unavailable, allowing other authentication providers to work.
+* Fix the `pyspnego-parse` console script failing with `TypeError: main() missing 1 required positional argument: 'args'`
 * Security fixes for the NTLM acceptor
   * Fix authentication bypass where an `AUTHENTICATE` message with only an LM response and `NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY` was accepted without knowledge of the password
     * With extended session security the LM response contains no password derived data, an NT response is now required

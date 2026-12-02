@@ -344,17 +344,17 @@
       version_suffix: -amd64
       product_id: DE12B597-D4BF-4B1B-BF5F-C5CE41AFBDFC
 
-    - version: 3.13.16
+    - version: 3.13.17
       version_suffix: -amd64
-      product_id: 56322D83-737F-4A85-9EC1-9FAB196A6970
+      product_id: DAC30545-E0EF-4714-BE89-50A8BB6A26BA
 
-    - version: 3.14.8
+    - version: 3.14.10
       version_suffix: -amd64
-      product_id: E60CC960-3B61-4FB9-B4A3-9D7788B81D9C
+      product_id: D9B9D8D6-119C-492B-B7CE-CDA816C5DBCD
 
-    - version: 3.15.0
-      version_suffix: rc3-amd64
-      product_id: 6E23005C-7173-4451-96AD-90D028344702
+    - version: 3.15.2
+      version_suffix: -amd64
+      product_id: C8EADAA3-9C41-4E17-9DD7-9A501AB7F978
 
   - name: ensure virtualenv package is installed for each Python install
     ansible.windows.win_command: '"{{ item }}\python.exe" -m pip install virtualenv'

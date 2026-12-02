@@ -674,8 +674,15 @@ def _parse_tls_extensions(
     return extensions
 
 
-def main(args: typing.List[str]) -> None:
-    """Main program entry point."""
+def main(args: typing.Optional[typing.List[str]] = None) -> None:
+    """Main program entry point.
+
+    Args are read from sys.argv when not specified, as is the case when called
+    through the pyspnego-parse console script.
+    """
+    if args is None:
+        args = sys.argv[1:]
+
     parsed_args = parse_args(args)
 
     if parsed_args.token:
@@ -923,4 +930,4 @@ def parse_tls_token(
 
 
 if __name__ == "__main__":  # pragma: nocover
-    main(sys.argv[1:])
+    main()
