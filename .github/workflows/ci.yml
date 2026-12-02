@@ -7,7 +7,8 @@ on:
     # A version tag also drafts its GitHub release with the sdist and wheel,
     # publishing that draft publishes to PyPI (publish.yml). Tag the release
     # with the version in src/spnego/_version.py, the build checks they match.
-    #   TAG="v$(uv run python -c 'import spnego; print(spnego.__version__)')" && git tag -a "$TAG" -m "$TAG" && git push origin "$TAG"
+    # Run from bash or fish:
+    #   sh -c 'TAG="v$(uv run python -c "from spnego._version import __version__; print(__version__)")" && git tag -a "$TAG" -m "$TAG" && git push origin "$TAG"'
     - 'v*'
     # Path filters are not applied to tag pushes.
     paths-ignore:
