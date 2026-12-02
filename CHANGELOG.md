@@ -25,6 +25,12 @@
 * Fix GSSAPI `GSS_S_BAD_NAME` and `GSS_S_BAD_MIC` errors not being mapped to `BadNameError` and `BadMICError`
 * Fix the memory leak of the in-memory Kerberos credential cache created for a `Password` or `KerberosKeytab` credential with GSSAPI
   * The cache, containing the TGT, was never destroyed and is now destroyed once the credential is no longer used
+* Security fixes for the CredSSP acceptor
+  * Require a 32 byte `clientNonce` when CredSSP version 5 or newer is negotiated, an initiator could omit it to bypass `credssp_min_protocol` and use the public key binding without the CVE-2018-0886 mitigations
+  * Use a constant time comparison for the `pubKeyAuth` value
+* Fix CredSSP `new_context()` not keeping the `credssp_tls_context` and `credssp_min_protocol` settings
+  * The new context used the default TLS context, which does not verify the server certificate, and allowed any CredSSP version
+* Read the CredSSP TLS data in 16 KiB chunks, the size of a TLS record, rather than 1 KiB to speed up `unwrap()` on large messages
 
 ## 0.12.4 - 2026-10-06
 

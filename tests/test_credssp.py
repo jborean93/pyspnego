@@ -2,8 +2,10 @@
 # Copyright: (c) 2020, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import os
 import re
 import socket
+import ssl
 
 import pytest
 
@@ -276,7 +278,10 @@ def test_credssp_pub_key_mismatch_acceptor(ntlm_cred):
     assert ntlm3 is not None
 
     request = TSRequest(
-        credssp._CREDSSP_VERSION, nego_tokens=NegoData(ntlm3), pub_key_auth=c._auth_context.wrap(b"bad").data
+        credssp._CREDSSP_VERSION,
+        nego_tokens=NegoData(ntlm3),
+        pub_key_auth=c._auth_context.wrap(b"bad").data,
+        client_nonce=os.urandom(32),
     )
 
     with pytest.raises(BadBindingsError, match="Public key verification failed, potential man in the middle attack"):
@@ -317,3 +322,94 @@ def test_credssp_no_credential(ntlm_cred):
 
     with pytest.raises(InvalidTokenError, match="No credential received on CredSSP TSRequest from initiator"):
         s.step(c.wrap(request.pack()).data)
+
+
+def _credssp_auth(c: credssp.CredSSPProxy, s: credssp.CredSSPProxy) -> None:
+    token = c.step()
+    while not (c.complete and s.complete):
+        token = s.step(token)
+        if token is None:
+            break
+
+        token = c.step(token)
+        if token is None:
+            break
+
+    assert c.complete
+    assert s.complete
+
+
+@pytest.mark.parametrize("client_nonce", [None, b"\x01" * 16])
+def test_credssp_acceptor_requires_nonce(client_nonce, ntlm_cred):
+    options = NegotiateOptions.use_ntlm
+    c = credssp.CredSSPProxy(
+        ntlm_cred[0], ntlm_cred[1], hostname=socket.gethostname(), protocol="credssp", options=options
+    )
+    s = credssp.CredSSPProxy(
+        None,
+        None,
+        hostname=socket.gethostname(),
+        protocol="credssp",
+        usage="accept",
+        options=options,
+        credssp_min_protocol=5,
+    )
+
+    server_tls_token = None
+    while c._auth_context is None:
+        server_tls_token = s.step(c.step(server_tls_token))
+
+    assert server_tls_token is not None
+    ntlm2_request = TSRequest.unpack(c.unwrap(server_tls_token).data)
+    assert ntlm2_request.nego_tokens is not None
+    ntlm3 = c._auth_context.step(ntlm2_request.nego_tokens[0].nego_token)
+    assert ntlm3 is not None
+
+    # Claiming version 6 passes credssp_min_protocol, without the nonce the pre CVE-2018-0886 binding would be used.
+    # This is a valid binding for that older form so it would be accepted without the nonce check.
+    server_public_key = s._tls_context.public_key
+    assert server_public_key
+    pub_key_auth = c._auth_context.wrap(credssp._get_pub_key_auth(server_public_key, "initiate")).data
+    request = TSRequest(6, nego_tokens=NegoData(ntlm3), pub_key_auth=pub_key_auth, client_nonce=client_nonce)
+
+    with pytest.raises(InvalidTokenError, match="CredSSP version 6 requires a 32 byte clientNonce"):
+        s.step(c.wrap(request.pack()).data)
+
+    assert not s.complete
+
+
+def test_credssp_new_context_keeps_settings():
+    tls_context = credssp._create_tls_context("initiate")
+    tls_context.context.verify_mode = ssl.CERT_REQUIRED
+    tls_context.context.check_hostname = False
+
+    c = credssp.CredSSPProxy("user", "pass", credssp_tls_context=tls_context, credssp_min_protocol=6)
+    c_new = c.new_context()
+
+    assert c_new._tls_context is tls_context
+    assert c_new._tls_context.context.verify_mode == ssl.CERT_REQUIRED
+    assert c_new._min_version == 6
+
+
+def test_credssp_new_context_default_tls_context():
+    c = credssp.CredSSPProxy("user", "pass")
+    c_new = c.new_context()
+
+    assert c_new._tls_context is not c._tls_context
+    assert c_new._min_version == 2
+
+
+def test_credssp_unwrap_multiple_records(ntlm_cred):
+    options = NegotiateOptions.use_ntlm
+    c = credssp.CredSSPProxy(
+        ntlm_cred[0], ntlm_cred[1], hostname=socket.gethostname(), protocol="credssp", options=options
+    )
+    s = credssp.CredSSPProxy(
+        None, None, hostname=socket.gethostname(), protocol="credssp", usage="accept", options=options
+    )
+    _credssp_auth(c, s)
+
+    # Larger than a single TLS record and not a multiple of the read size.
+    plaintext = os.urandom(16384 * 4 + 123)
+    assert s.unwrap(c.wrap(plaintext).data).data == plaintext
+    assert c.unwrap(s.wrap(plaintext).data).data == plaintext

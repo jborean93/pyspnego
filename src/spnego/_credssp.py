@@ -3,6 +3,7 @@
 
 import base64
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -56,6 +57,10 @@ log = logging.getLogger(__name__)
 
 # The protocol version understood by the client and server.
 _CREDSSP_VERSION = 6
+
+# The maximum plaintext length of a TLS record (2^14), SSLObject.read() returns at most one record so there is no
+# benefit in reading more than this at a time.
+_TLS_RECORD_SIZE = 16384
 _X509_CERTIFICATE: typing.Optional[typing.Tuple[bytes, bytes, bytes]] = None
 
 F = typing.TypeVar("F", bound=typing.Callable[..., typing.Any])
@@ -290,6 +295,7 @@ class CredSSPProxy(ContextProxy):
         self._selected_version: typing.Optional[int] = None
 
         self._tls_context: CredSSPTLSContext
+        self._custom_tls_context: typing.Optional[CredSSPTLSContext] = kwargs.get("credssp_tls_context", None)
         if "credssp_tls_context" in kwargs:
             self._tls_context = kwargs["credssp_tls_context"]
 
@@ -338,6 +344,13 @@ class CredSSPProxy(ContextProxy):
         raise OperationNotAvailableError(context_msg="CredSSP does not have a session key to share")
 
     def new_context(self) -> "CredSSPProxy":
+        credssp_kwargs: typing.Dict[str, typing.Any] = {
+            "credssp_negotiate_context": self._auth_context.new_context() if self._auth_context else None,
+            "credssp_min_protocol": self._min_version,
+        }
+        if self._custom_tls_context:
+            credssp_kwargs["credssp_tls_context"] = self._custom_tls_context
+
         return CredSSPProxy(
             username=self._credentials,
             hostname=self._hostname,
@@ -347,7 +360,7 @@ class CredSSPProxy(ContextProxy):
             usage=self.usage,
             protocol=self.protocol,
             options=self.options,
-            credssp_negotiate_context=self._auth_context.new_context() if self._auth_context else None,
+            **credssp_kwargs,
         )
 
     def step(
@@ -498,10 +511,18 @@ class CredSSPProxy(ContextProxy):
 
             return
 
+        # CredSSP 5+ binds the public key with the nonce to mitigate CVE-2018-0886. Without this check an initiator
+        # could state it uses a newer version, which passes the credssp_min_protocol check, but omit the nonce so the
+        # pre version 5 public key binding is used.
+        if self._selected_version >= 5 and (not auth_request.client_nonce or len(auth_request.client_nonce) != 32):
+            raise InvalidTokenError(
+                context_msg=f"CredSSP version {self._selected_version} requires a 32 byte clientNonce from the initiator"
+            )
+
         actual_key = self._auth_context.unwrap(auth_request.pub_key_auth).data
         public_key = self._tls_context.public_key or b""
         expected_key = _get_pub_key_auth(public_key, "initiate", nonce=auth_request.client_nonce)
-        if actual_key != expected_key:
+        if not hmac.compare_digest(actual_key, expected_key):
             raise BadBindingsError(context_msg="Public key verification failed, potential man in the middle attack")
 
         nego_token = NegoData(nego_out_token) if nego_out_token else None
@@ -636,7 +657,7 @@ class CredSSPProxy(ContextProxy):
         chunks = []
         while True:
             try:
-                chunks.append(self._tls_object.read())
+                chunks.append(self._tls_object.read(_TLS_RECORD_SIZE))
             except ssl.SSLWantReadError:
                 break
 
