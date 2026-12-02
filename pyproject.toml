@@ -45,6 +45,19 @@ pyspnego-parse = "spnego.__main__:main"
 [project.urls]
 homepage = "https://github.com/jborean93/pyspnego"
 
+[dependency-groups]
+dev = [
+    "gssapi >= 1.6.0; sys_platform != 'win32'",
+    "krb5 >= 0.3.0; sys_platform != 'win32'",
+    "mypy >= 1.17.1",
+    "pytest",
+    "pytest-cov",
+    "pytest-mock",
+    "pywin32; sys_platform == 'win32'",
+    "ruamel.yaml",
+    "ruff >= 0.16.4",
+]
+
 [tool.setuptools]
 include-package-data = true
 
