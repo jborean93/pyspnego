@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import socket
+import unittest.mock
 
 import pytest
 
@@ -162,6 +163,15 @@ def test_invalid_lm_compat_level(level, monkeypatch):
     monkeypatch.setenv("LM_COMPAT_LEVEL", str(level))
 
     expected = "Invalid LM_COMPAT_LEVEL %s, must be between 0 and 5" % level
+    with pytest.raises(SpnegoError, match=re.escape(expected)):
+        ntlm.NTLMProxy("user", "pass")
+
+
+@pytest.mark.parametrize("value", ["", "2", "true"])
+def test_invalid_ntlm_allow_weak_keys(value, monkeypatch):
+    monkeypatch.setenv("NTLM_ALLOW_WEAK_KEYS", value)
+
+    expected = "Invalid NTLM_ALLOW_WEAK_KEYS '%s', must be 0 or 1" % value
     with pytest.raises(SpnegoError, match=re.escape(expected)):
         ntlm.NTLMProxy("user", "pass")
 
@@ -511,6 +521,178 @@ def test_ntlm_bad_mic(ntlm_cred):
 
     with pytest.raises(InvalidTokenError, match="Invalid MIC in NTLM authentication message"):
         s.step(auth.tobytes())
+
+
+def test_ntlm_accept_lm_ess_without_nt_response(ntlm_cred):
+    # With ESS the LmChallengeResponse is ClientChallenge + Z(16) which has no knowledge of the password.
+    s = spnego.server(options=spnego.NegotiateOptions.use_ntlm, protocol="ntlm")
+
+    flags = NegotiateFlags.extended_session_security | NegotiateFlags.unicode | NegotiateFlags.ntlm
+    s.step(Negotiate(flags).pack())
+
+    domain, username = ntlm_cred[0].split("\\", 1)
+    auth = Authenticate(
+        flags,
+        lm_challenge_response=os.urandom(8) + (b"\x00" * 16),
+        nt_challenge_response=b"",
+        domain_name=domain,
+        username=username,
+    )
+
+    with pytest.raises(InvalidTokenError, match="extended session security requires an NT response"):
+        s.step(auth.pack())
+
+    assert not s.complete
+
+
+def _strip_authenticate_mic(b_auth: bytes) -> bytes:
+    """Removes the Version and MIC fields from an Authenticate message by moving the payload to offset 64."""
+    auth = Authenticate.unpack(b_auth)
+    payload_offset = auth._payload_offset
+    removed = payload_offset - 64
+
+    data = bytearray(b_auth[:64]) + bytearray(b_auth[payload_offset:])
+    for field_offset in [12, 20, 28, 36, 44, 52]:
+        offset_idx = field_offset + 4
+        value = int.from_bytes(data[offset_idx : offset_idx + 4], "little")
+        data[offset_idx : offset_idx + 4] = (value - removed).to_bytes(4, "little")
+
+    return bytes(data)
+
+
+def test_ntlm_mic_stripped(ntlm_cred):
+    c = spnego.client(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_ntlm,
+        protocol="ntlm",
+    )
+    s = spnego.server(options=spnego.NegotiateOptions.use_ntlm, protocol="ntlm")
+
+    b_auth = c.step(s.step(c.step())) or b""
+    stripped = _strip_authenticate_mic(b_auth)
+
+    stripped_auth = Authenticate.unpack(stripped)
+    assert stripped_auth.mic is None
+    assert stripped_auth.nt_challenge_response == Authenticate.unpack(b_auth).nt_challenge_response
+
+    with pytest.raises(InvalidTokenError, match="MIC is required but not present"):
+        s.step(stripped)
+
+    assert not s.complete
+
+
+def test_ntlm_bindings_ntlmv1(ntlm_cred, monkeypatch):
+    monkeypatch.setenv("LM_COMPAT_LEVEL", "2")
+    c = spnego.client(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_ntlm,
+        protocol="ntlm",
+    )
+    monkeypatch.delenv("LM_COMPAT_LEVEL")
+
+    acceptor_cbt = spnego.channel_bindings.GssChannelBindings(application_data=b"tls-host-data:test")
+    s = spnego.server(options=spnego.NegotiateOptions.use_ntlm, protocol="ntlm", channel_bindings=acceptor_cbt)
+
+    auth = c.step(s.step(c.step()))
+
+    with pytest.raises(BadBindingsError, match="initiator used NTLMv1 which cannot provide bindings"):
+        s.step(auth)
+
+
+def test_ntlm_bindings_zero_hash(ntlm_cred):
+    initiator_cbt = spnego.channel_bindings.GssChannelBindings(application_data=b"tls-host-data:test")
+    c = spnego.client(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_ntlm,
+        protocol="ntlm",
+        channel_bindings=initiator_cbt,
+    )
+
+    acceptor_cbt = spnego.channel_bindings.GssChannelBindings(application_data=b"tls-host-data:test")
+    s = spnego.server(options=spnego.NegotiateOptions.use_ntlm, protocol="ntlm", channel_bindings=acceptor_cbt)
+
+    challenge = s.step(c.step())
+
+    # Windows clients send an all zero hash when no bindings were provided, this is accepted for compatibility.
+    with unittest.mock.patch.object(ntlm, "md5", return_value=b"\x00" * 16):
+        auth = c.step(challenge)
+
+    s.step(auth)
+    assert s.complete
+
+
+def _initiator_challenge(b_negotiate: bytes, add: int = 0, remove: int = 0) -> bytes:
+    target_name = to_text(socket.gethostname()).upper()
+    target_info = TargetInfo()
+    target_info[AvId.nb_computer_name] = target_name
+    target_info[AvId.nb_domain_name] = "WORKSTATION"
+    target_info[AvId.dns_computer_name] = to_text(socket.gethostname())
+    target_info[AvId.timestamp] = FileTime.now()
+
+    negotiate = Negotiate.unpack(b_negotiate)
+    flags = (negotiate.flags | add) & ~(NegotiateFlags.oem | remove)
+    return Challenge(flags, os.urandom(8), target_name=target_name, target_info=target_info).pack()
+
+
+def test_ntlm_initiator_ignores_unrequested_flags(ntlm_cred):
+    c = spnego.client(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_ntlm,
+        protocol="ntlm",
+    )
+
+    extra = NegotiateFlags.datagram | NegotiateFlags.identity | NegotiateFlags.target_info
+    b_auth = c.step(_initiator_challenge(c.step() or b"", extra))
+    auth = Authenticate.unpack(b_auth or b"")
+
+    assert auth.flags & NegotiateFlags.datagram == 0
+    assert auth.flags & NegotiateFlags.identity == 0
+    assert auth.flags & NegotiateFlags.target_info
+    assert auth.flags & NegotiateFlags.key_128
+
+
+def test_ntlm_initiator_requires_key_128(ntlm_cred):
+    c = spnego.client(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_ntlm,
+        protocol="ntlm",
+    )
+
+    challenge = _initiator_challenge(c.step() or b"", add=NegotiateFlags.target_info, remove=NegotiateFlags.key_128)
+
+    with pytest.raises(OperationNotAvailableError, match="did not negotiate 128-bit encryption"):
+        c.step(challenge)
+
+
+@pytest.mark.parametrize("key_56", [True, False])
+def test_ntlm_initiator_allow_weak_keys(key_56, ntlm_cred, monkeypatch):
+    monkeypatch.setenv("NTLM_ALLOW_WEAK_KEYS", "1")
+    c = spnego.client(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_ntlm,
+        protocol="ntlm",
+    )
+    monkeypatch.delenv("NTLM_ALLOW_WEAK_KEYS")
+
+    remove = NegotiateFlags.key_128 | (0 if key_56 else NegotiateFlags.key_56)
+    b_auth = c.step(_initiator_challenge(c.step() or b"", add=NegotiateFlags.target_info, remove=remove))
+    auth = Authenticate.unpack(b_auth or b"")
+
+    assert c.complete
+    assert auth.flags & NegotiateFlags.key_128 == 0
+    assert bool(auth.flags & NegotiateFlags.key_56) == key_56
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,7 @@
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
 import base64
+import hmac
 import logging
 import os
 import socket
@@ -290,6 +291,19 @@ class NTLMProxy(ContextProxy):
         if lm_compat_level == 0:
             self._context_req &= ~NegotiateFlags.extended_session_security
 
+        # Mirrors the 'Require 128-bit encryption' option of the Windows 'Minimum session security for NTLM SSP based
+        # clients' policy, enabled by default since Windows 7. The negotiated key strength weakens the RC4 key used
+        # for sealing and for the signatures so the initiator fails if the acceptor does not negotiate 128-bit keys.
+        # Set NTLM_ALLOW_WEAK_KEYS=1 to allow 40 or 56-bit keys with legacy acceptors. This is a temporary escape hatch
+        # and will be removed in a future version once it is known whether any real world acceptors need it.
+        # https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/network-security-minimum-session-security-for-ntlm-ssp-based-including-secure-rpc-clients
+        allow_weak_keys = os.environ.get("NTLM_ALLOW_WEAK_KEYS", "0")
+        if allow_weak_keys not in ["0", "1"]:
+            raise SpnegoError(
+                ErrorCode.failure, context_msg="Invalid NTLM_ALLOW_WEAK_KEYS '%s', must be 0 or 1" % allow_weak_keys
+            )
+        self._allow_weak_keys = allow_weak_keys == "1"
+
         if self.usage == "initiate":
             self._credential = _NTLMCredential(next(c for c in credentials if "ntlm" in c.supported_protocols))
 
@@ -431,6 +445,23 @@ class NTLMProxy(ContextProxy):
         in_token = in_token or b""
         challenge = Challenge.unpack(in_token)
 
+        # The acceptor can only select from the capabilities the initiator offered, drop anything else it set so it
+        # cannot add behaviour the initiator never requested. The target flags describe the acceptor so are kept.
+        flags = challenge.flags & (
+            self._temp_negotiate.flags
+            | NegotiateFlags.target_info
+            | NegotiateFlags.target_type_domain
+            | NegotiateFlags.target_type_server
+            | NegotiateFlags.target_type_share
+        )
+
+        # MS-NLMP ClientRequire128bitEncryption, see NTLM_ALLOW_WEAK_KEYS in __init__.
+        if not self._allow_weak_keys and not flags & NegotiateFlags.key_128:
+            raise OperationNotAvailableError(
+                context_msg="NTLM acceptor did not negotiate 128-bit encryption which is required by the initiator, "
+                "set NTLM_ALLOW_WEAK_KEYS=1 to allow weaker keys"
+            )
+
         # Lots of mypy failures with self._credential, cast it to non Optional as it will always be set here.
         credential = typing.cast(_NTLMCredential, self._credential)
         auth_kwargs: typing.Dict[str, typing.Any] = {
@@ -438,21 +469,22 @@ class NTLMProxy(ContextProxy):
             "username": credential.username,
         }
 
-        if challenge.flags & NegotiateFlags.version:
+        if flags & NegotiateFlags.version:
             auth_kwargs["version"] = Version.get_current()
             auth_kwargs["workstation"] = _get_workstation()
 
         nt_challenge, lm_challenge, key_exchange_key = self._compute_response(
             challenge,
+            flags,
             credential,
             channel_bindings=channel_bindings or self.channel_bindings,
         )
 
-        if challenge.flags & NegotiateFlags.key_exch:
+        if flags & NegotiateFlags.key_exch:
             # This is only documented on the server side for MS-NLMP but is also valid for the client. The actual
             # session key is the KeyExchangeKey like normal unless sign or seal is negotiated.
 
-            if challenge.flags & NegotiateFlags.sign or challenge.flags & NegotiateFlags.seal:
+            if flags & NegotiateFlags.sign or flags & NegotiateFlags.seal:
                 self._session_key = os.urandom(16)
                 auth_kwargs["encrypted_session_key"] = rc4k(key_exchange_key, self._session_key)
 
@@ -463,7 +495,7 @@ class NTLMProxy(ContextProxy):
         else:
             self._session_key = key_exchange_key
 
-        authenticate = Authenticate(challenge.flags, lm_challenge, nt_challenge, **auth_kwargs)
+        authenticate = Authenticate(flags, lm_challenge, nt_challenge, **auth_kwargs)
 
         if self._mic_required:
             authenticate.mic = self._calculate_mic(
@@ -582,20 +614,38 @@ class NTLMProxy(ContextProxy):
                         context_msg="Acceptor bindings specified but not present in initiator response"
                     )
 
+                # Windows initiators send an all zero hash when the caller did not provide any bindings. MS-NLMP
+                # defines this as the absence of bindings but it is accepted for compatibility with those clients.
                 expected_bindings = target_info[AvId.channel_bindings]
                 actual_bindings = md5(channel_bindings.pack())
-                if expected_bindings not in [actual_bindings, b"\x00" * 16]:
+                if expected_bindings != b"\x00" * 16 and not hmac.compare_digest(expected_bindings, actual_bindings):
                     raise BadBindingsError(context_msg="Acceptor bindings do not match initiator bindings")
 
+            # The MsvAvFlags value is protected by the NTProofStr but the MIC location in the message is not. Fail if
+            # the initiator states a MIC is present but the message was altered to drop it.
             if target_info.get(AvId.flags, 0) & AvFlags.mic:
                 expected_mic = auth.mic
+                if expected_mic is None:
+                    raise InvalidTokenError(context_msg="NTLM authentication message MIC is required but not present")
 
         else:
             if not self._nt_v1:
                 raise InvalidTokenError(context_msg="Acceptor settings are set to reject NTv1 responses")
 
+            elif channel_bindings:
+                raise BadBindingsError(
+                    context_msg="Acceptor bindings specified but initiator used NTLMv1 which cannot provide bindings"
+                )
+
             elif not auth.nt_challenge_response and not self._lm:
                 raise InvalidTokenError(context_msg="Acceptor settings are set to reject LM responses")
+
+            elif not auth.nt_challenge_response and auth.flags & NegotiateFlags.extended_session_security:
+                # With extended session security the LmChallengeResponse is just the client challenge and padding, it
+                # contains nothing derived from the password so cannot be used to authenticate the initiator.
+                raise InvalidTokenError(
+                    context_msg="NTLM authentication with extended session security requires an NT response"
+                )
 
             client_challenge = b"\x00" * 8
             if auth.flags & NegotiateFlags.extended_session_security:
@@ -613,10 +663,10 @@ class NTLMProxy(ContextProxy):
         auth_success = False
 
         if auth.nt_challenge_response:
-            auth_success = auth.nt_challenge_response == expected_nt
+            auth_success = hmac.compare_digest(auth.nt_challenge_response, expected_nt)
 
         elif auth.lm_challenge_response:
-            auth_success = auth.lm_challenge_response == expected_lm
+            auth_success = hmac.compare_digest(auth.lm_challenge_response, expected_lm)
 
         if not auth_success:
             raise InvalidTokenError(context_msg="Invalid NTLM response from initiator")
@@ -629,11 +679,11 @@ class NTLMProxy(ContextProxy):
         else:
             self._session_key = key_exchange_key
 
-        if expected_mic:
+        if expected_mic is not None:
             auth.mic = b"\x00" * 16
             actual_mic = self._calculate_mic(self.session_key, negotiate.pack(), challenge.pack(), auth.pack())
 
-            if actual_mic != expected_mic:
+            if not hmac.compare_digest(actual_mic, expected_mic):
                 raise InvalidTokenError(context_msg="Invalid MIC in NTLM authentication message")
 
         self._context_attr = auth.flags
@@ -872,7 +922,7 @@ class NTLMProxy(ContextProxy):
             data,
         )
 
-        if expected_sig != mic:
+        if not hmac.compare_digest(expected_sig, mic):
             raise BadMICError(context_msg="Invalid Message integrity Check (MIC) detected")
 
         return 0
@@ -928,6 +978,7 @@ class NTLMProxy(ContextProxy):
     def _compute_response(
         self,
         challenge: Challenge,
+        flags: int,
         credential: _NTLMCredential,
         channel_bindings: typing.Optional[GssChannelBindings],
     ) -> typing.Tuple[bytes, bytes, bytes]:
@@ -965,7 +1016,7 @@ class NTLMProxy(ContextProxy):
 
         else:
             return compute_response_v1(
-                challenge.flags,
+                flags,
                 credential.nt_hash,
                 credential.lm_hash,
                 challenge.server_challenge,
