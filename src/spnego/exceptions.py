@@ -7,7 +7,7 @@ import typing
 GSSError: typing.Type[Exception]
 try:
     from gssapi.raw import GSSError  # type: ignore
-except (ImportError, OSError) as e:
+except (ImportError, OSError) as e:  # gssapi raises OSError on Windows when MIT krb5 is unavailable
     GSSError = Exception
 
 WinError: typing.Type[Exception]
