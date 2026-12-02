@@ -74,18 +74,17 @@ lib::setup::python_requirements() {
         echo "::group::Installing Python Requirements"
     fi
 
-    echo "Installing spnego"
-
-    # Getting the version is important so that pip prioritises our local dist
-    python -m pip install build
-    SPNEGO_VERSION="$( python -c "import build.util; print(build.util.project_wheel_metadata('.').get('Version'))" )"
-
-    python -m pip install pyspnego=="${SPNEGO_VERSION}" \
-        --find-links dist \
-        --verbose
-
+    # The test and sanity tools at the versions uv.lock pins, then the wheel
+    # built in dist on its own so the tests run against what is published.
+    # UV_PYTHON selects the interpreter, UV_PROJECT_ENVIRONMENT the venv path.
     echo "Installing dev dependencies"
-    python -m pip install -r requirements-test.txt
+    uv sync --locked --no-install-project
+
+    echo "Installing spnego"
+    uv pip install \
+        --python "${UV_PROJECT_ENVIRONMENT:-.venv}" \
+        --no-deps \
+        dist/pyspnego-*.whl
 
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"
@@ -97,9 +96,9 @@ lib::sanity::run() {
         echo "::group::Running Sanity Checks"
     fi
 
-    python -m ruff check .
-    python -m ruff format . --check
-    python -m mypy .
+    uv run --no-sync ruff check .
+    uv run --no-sync ruff format . --check
+    uv run --no-sync mypy .
 
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"
@@ -114,7 +113,7 @@ lib::tests::run() {
     # The Kerberos tests need a KDC, the PowerShell script starts one and runs
     # the command given with the realm details set in the environment.
     pwsh -NoProfile -NonInteractive -File build_helpers/run-with-kdc.ps1 \
-        python -m pytest \
+        uv run --no-sync python -m pytest \
         -v \
         --junitxml junit/test-results.xml \
         --cov spnego \

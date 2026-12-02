@@ -122,9 +122,6 @@ ENV/
 # vim
 *.swp
 
-# uv
-uv.lock
-
 # Integration test files
 tests/integration/artifact.zip
 tests/integration/cert_setup

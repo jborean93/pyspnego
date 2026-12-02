@@ -74,6 +74,24 @@ Both `initiate` and `accept` usages are supported when specifying `protocol='cre
 acceptor is free of any bugs so use with caution.
 
 
+## Development
+
+Dependencies are managed with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv sync
+uv run pytest
+```
+
+Run `uv lock` after changing the dependencies in `pyproject.toml`.
+
+## Releasing
+
+1. Set the version in `src/spnego/_version.py` and push a matching `v*` tag.
+2. CI builds and tests the release and attaches it to a draft GitHub release.
+3. Publishing the draft release uploads it to PyPI.
+
+
 ## Backlog
 
 * Add support for anonymous authentication

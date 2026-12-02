@@ -19,16 +19,20 @@ apt-get -y install \
     python3 \
     python3-{dev,pip,venv}
 
-# Debian does not allow pip to install into the system Python
-python3 -m venv /tmp/venv
-export PATH="/tmp/venv/bin:${PATH}"
+# Debian does not allow pip to install into the system Python, uv is
+# installed into its own venv and the test venv is kept out of the mounted
+# source directory.
+python3 -m venv /tmp/uv
+/tmp/uv/bin/python -m pip install uv
+export PATH="/tmp/uv/bin:${PATH}"
+export UV_PYTHON=python3
+export UV_PROJECT_ENVIRONMENT=/tmp/venv
 
 # Ensure locale settings in test work
 sed -i -e 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
 dpkg-reconfigure --frontend=noninteractive locales
 
-python -m pip install build
-python -m build
+uv build
 lib::setup::python_requirements
 
 # Ensure we don't pollute the local dir + mypy doesn't like this
