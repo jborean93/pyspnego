@@ -13,6 +13,18 @@
 * The NTLM initiator now fails if the acceptor does not negotiate 128-bit encryption, matching the Windows default for the `Minimum session security for NTLM SSP based clients` policy
   * Set the env var `NTLM_ALLOW_WEAK_KEYS=1` to allow 40 or 56-bit keys with legacy acceptors
   * This env var is temporary and will be removed in a future version once it is known whether it is needed in real world scenarios, please open an issue if you need to set it
+* Security fixes for the SPNEGO initiator
+  * Require the acceptor's `mechListMIC` when the acceptor selected a mech other than the initiator's preferred mech or sent `request-mic`, as per RFC 4178, to detect the mech list being altered to downgrade the mech
+  * Only treat the negotiation as complete on `accept-completed` once the mech context has also completed
+  * Fail when the acceptor selects a mech that was not offered
+* Fix the SPNEGO acceptor passing the initiator's optimistic token to a mech it was not created for
+  * An acceptor without Kerberos failed when a Windows client offered Kerberos first, it now discards the token and continues with the next common mech like NTLM as per RFC 4178
+  * The `request-mic` state is now based on the mech selected rather than the acceptor's preferred mech
+* Fail when a completed SPNEGO context receives a `NegTokenInit` or no token rather than restarting the negotiation while still reporting it is complete
+* Fix SPNEGO `new_context()` not keeping the credentials of the original context and only supporting the mech that was selected by the original context
+* Fix GSSAPI `GSS_S_BAD_NAME` and `GSS_S_BAD_MIC` errors not being mapped to `BadNameError` and `BadMICError`
+* Fix the memory leak of the in-memory Kerberos credential cache created for a `Password` or `KerberosKeytab` credential with GSSAPI
+  * The cache, containing the TGT, was never destroyed and is now destroyed once the credential is no longer used
 
 ## 0.12.4 - 2026-10-06
 

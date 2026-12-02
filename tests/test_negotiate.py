@@ -2,6 +2,7 @@
 # Copyright: (c) 2020, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import socket
 import typing
 
 import pytest
@@ -11,7 +12,7 @@ import spnego._gss
 from spnego._context import GSSMech
 from spnego._negotiate import NegotiateProxy
 from spnego._spnego import NegState, NegTokenInit, NegTokenResp
-from spnego.exceptions import BadMechanismError, InvalidTokenError
+from spnego.exceptions import BadMechanismError, BadMICError, InvalidTokenError
 
 
 def test_token_rejected(ntlm_cred):
@@ -301,3 +302,205 @@ def test_initiator_accepts_kerberos_alias_supported_mech(supported_mech):
     assert c.step(resp) is None
     assert c.complete
     assert c.negotiated_protocol == "kerberos"
+
+
+def _ntlm_only_server(monkeypatch: pytest.MonkeyPatch) -> NegotiateProxy:
+    s = NegotiateProxy(usage="accept", options=spnego.NegotiateOptions.use_negotiate)
+    monkeypatch.setattr(s, "_preferred_mech_list", lambda: [GSSMech.ntlm])
+    return s
+
+
+def _kerberos_first_client(ntlm_cred: typing.Tuple[str, str]) -> NegotiateProxy:
+    return NegotiateProxy(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        usage="initiate",
+        options=spnego.NegotiateOptions.use_negotiate,
+        _negotiate_contexts={GSSMech.kerberos: FakeKerberosContext("initiate")},
+    )
+
+
+def test_acceptor_discards_optimistic_token_for_other_mech(ntlm_cred, monkeypatch, kerberos_preferred):
+    s = _ntlm_only_server(monkeypatch)
+
+    # Windows offers Kerberos first with an AP-REQ, an acceptor without Kerberos must not give it to NTLM.
+    mech_types = [GSSMech._ms_kerberos.value, GSSMech.kerberos.value, GSSMech.ntlm.value]
+    out_token = s.step(NegTokenInit(mech_types=mech_types, mech_token=b"AP-REQ").pack())
+    assert out_token
+    resp = spnego._spnego.unpack_token(out_token)
+
+    assert isinstance(resp, NegTokenResp)
+    assert resp.neg_state == NegState.request_mic
+    assert resp.supported_mech == GSSMech.ntlm.value
+    assert resp.response_token is None
+    assert not s.complete
+
+
+def _negotiate_to_final_token(c: NegotiateProxy, s: NegotiateProxy) -> bytes:
+    """Runs a client that prefers Kerberos against an NTLM only server up to the server's final token."""
+    init = c.step()
+    assert init
+    assert isinstance(spnego._spnego.unpack_token(init), NegTokenInit)
+
+    resp = s.step(init)
+    assert resp
+    neg_resp = spnego._spnego.unpack_token(resp)
+    assert isinstance(neg_resp, NegTokenResp)
+    assert neg_resp.neg_state == NegState.request_mic
+
+    challenge = s.step(c.step(resp))
+    final = s.step(c.step(challenge))
+    assert final
+    assert s.complete
+
+    return final
+
+
+def test_negotiate_non_preferred_mech_exchanges_mic(ntlm_cred, monkeypatch, kerberos_preferred):
+    c = _kerberos_first_client(ntlm_cred)
+    s = _ntlm_only_server(monkeypatch)
+
+    final = _negotiate_to_final_token(c, s)
+    final_resp = spnego._spnego.unpack_token(final)
+    assert isinstance(final_resp, NegTokenResp)
+    assert final_resp.neg_state == NegState.accept_complete
+    assert final_resp.mech_list_mic
+
+    assert c.step(final) is None
+    assert c.complete
+    assert c.negotiated_protocol == "ntlm"
+    assert s.negotiated_protocol == "ntlm"
+
+
+def test_initiator_requires_mic_for_non_preferred_mech(ntlm_cred, monkeypatch, kerberos_preferred):
+    c = _kerberos_first_client(ntlm_cred)
+    s = _ntlm_only_server(monkeypatch)
+
+    _negotiate_to_final_token(c, s)
+
+    # The acceptor's mechListMIC protects against the mech list being altered to downgrade from Kerberos.
+    stripped = NegTokenResp(neg_state=NegState.accept_complete).pack()
+    with pytest.raises(BadMICError, match="without the required mechListMIC"):
+        c.step(stripped)
+
+    assert not c.complete
+
+
+def test_initiator_accept_complete_with_incomplete_context():
+    c = NegotiateProxy(
+        usage="initiate",
+        options=spnego.NegotiateOptions.use_negotiate,
+        _negotiate_contexts={GSSMech.kerberos: FakeKerberosContext("initiate")},
+    )
+    c.step()
+
+    resp = NegTokenResp(neg_state=NegState.accept_complete, supported_mech=GSSMech.kerberos.value).pack()
+    with pytest.raises(InvalidTokenError, match="mech context is not complete"):
+        c.step(resp)
+
+    assert not c.complete
+
+
+def test_initiator_supported_mech_not_offered():
+    c = NegotiateProxy(
+        usage="initiate",
+        options=spnego.NegotiateOptions.use_negotiate,
+        _negotiate_contexts={GSSMech.kerberos: FakeKerberosContext("initiate")},
+    )
+    c.step()
+
+    resp = NegTokenResp(neg_state=NegState.accept_incomplete, supported_mech=GSSMech.ntlm.value).pack()
+    with pytest.raises(InvalidTokenError, match="selected mech .* that was not offered"):
+        c.step(resp)
+
+
+def test_acceptor_rejects_init_after_complete(kerberos_preferred):
+    kerb = FakeKerberosContext("accept")
+    s = NegotiateProxy(
+        usage="accept",
+        options=spnego.NegotiateOptions.use_negotiate,
+        _negotiate_contexts={GSSMech.kerberos: kerb},
+    )
+
+    init = NegTokenInit(mech_types=[GSSMech.kerberos.value], mech_token=b"AP-REQ").pack()
+    s.step(init)
+    assert s.complete
+
+    with pytest.raises(InvalidTokenError, match="NegTokenInit but the context is already complete"):
+        s.step(init)
+
+    assert s.complete
+    assert s._context is kerb
+    assert kerb.tokens == [b"AP-REQ"]
+
+
+def test_step_without_token_after_complete(ntlm_cred):
+    c = NegotiateProxy(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_negotiate,
+    )
+    s = NegotiateProxy(usage="accept", options=spnego.NegotiateOptions.use_negotiate)
+
+    c.step(s.step(c.step(s.step(c.step()))))
+    assert c.complete
+    assert s.complete
+
+    for context in [c, s]:
+        with pytest.raises(InvalidTokenError, match="no SPNEGO token but the context is already complete"):
+            context.step()
+
+        assert context.complete
+        assert context.negotiated_protocol == "ntlm"
+
+    assert s.client_principal == ntlm_cred[0]
+
+
+def test_new_context_keeps_credentials(ntlm_cred):
+    c = NegotiateProxy(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_negotiate,
+    )
+    s = NegotiateProxy(usage="accept", options=spnego.NegotiateOptions.use_negotiate)
+
+    # Copied before the first step there are no mech contexts to copy, the credentials must still be used.
+    c_new = c.new_context()
+    assert c_new._credentials == c._credentials
+
+    c_new.step(s.step(c_new.step(s.step(c_new.step()))))
+    assert c_new.complete
+    assert s.complete
+    assert s.client_principal == ntlm_cred[0]
+
+
+def test_new_context_after_complete_keeps_all_mechs(ntlm_cred, monkeypatch, kerberos_preferred):
+    s = NegotiateProxy(
+        usage="accept",
+        options=spnego.NegotiateOptions.use_negotiate,
+        _negotiate_contexts={GSSMech.kerberos: FakeKerberosContext("accept")},
+    )
+
+    c = NegotiateProxy(
+        ntlm_cred[0],
+        ntlm_cred[1],
+        hostname=socket.gethostname(),
+        options=spnego.NegotiateOptions.use_negotiate,
+    )
+    monkeypatch.setattr(c, "_preferred_mech_list", lambda: [GSSMech.ntlm])
+
+    c.step(s.step(c.step(s.step(c.step()))))
+    assert s.complete
+    assert s.negotiated_protocol == "ntlm"
+
+    # The completed context only keeps the chosen mech, the copy must still accept the other mechs.
+    s_new = s.new_context()
+    out_token = s_new.step(NegTokenInit(mech_types=[GSSMech.kerberos.value], mech_token=b"AP-REQ").pack())
+    assert out_token
+    resp = spnego._spnego.unpack_token(out_token)
+    assert isinstance(resp, NegTokenResp)
+    assert resp.neg_state == NegState.accept_complete
+    assert s_new.negotiated_protocol == "kerberos"

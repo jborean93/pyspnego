@@ -32,6 +32,7 @@ from spnego._sspi import SSPIProxy
 from spnego.channel_bindings import GssChannelBindings
 from spnego.exceptions import (
     BadMechanismError,
+    BadMICError,
     InvalidTokenError,
     NegotiateOptions,
     NoContextError,
@@ -80,12 +81,20 @@ class NegotiateProxy(ContextProxy):
         # offered, for example the MS Kerberos OID that Windows lists before the standard Kerberos OID.
         self._supported_mech: typing.Optional[str] = None
 
+        # Every context created when building the mech list, used by new_context() as the context list is trimmed to
+        # the chosen mech once complete.
+        self._all_contexts: typing.Dict[GSSMech, ContextProxy] = {}
+
         self._init_sent = False
         self._mech_sent = False
         self._mic_sent = False
         self._mic_recv = False
         # DCE will always send a MIC token, even for Kerberos.
         self._mic_required = bool(self.context_req & ContextReq.dce_style)
+        # Whether the initiator must receive a mechListMIC from the acceptor before completing. This is only set when
+        # the MIC protects against a mech downgrade (RFC 4178 5) and not just because the mech produced one.
+        self._mic_expected = False
+        self._accept_complete_recv = False
 
     @classmethod
     def available_protocols(cls, options: typing.Optional[NegotiateOptions] = None) -> typing.List[str]:
@@ -131,6 +140,7 @@ class NegotiateProxy(ContextProxy):
 
     def new_context(self) -> "NegotiateProxy":
         return NegotiateProxy(
+            username=self._credentials,
             hostname=self._hostname,
             service=self._service,
             channel_bindings=self.channel_bindings,
@@ -138,7 +148,7 @@ class NegotiateProxy(ContextProxy):
             usage=self.usage,
             protocol=self.protocol,
             options=self.options,
-            _negotiate_contexts={m: c[0].new_context() for m, c in self._context_list.items()},
+            _negotiate_contexts={m: c.new_context() for m, c in self._all_contexts.items()} or None,
         )
 
     def step(
@@ -164,6 +174,9 @@ class NegotiateProxy(ContextProxy):
         if is_spnego:
             # Step 3. Process / generate the mechListMIC.
             out_mic = self._step_spnego_mic(in_mic=mech_list_mic)
+
+            if self._accept_complete_recv:
+                self._step_spnego_accept_complete()
 
             # Step 4. Generate the output SPNEGO token.
             out_token = self._step_spnego_output(out_token=mech_token_out, out_mic=out_mic)
@@ -196,6 +209,11 @@ class NegotiateProxy(ContextProxy):
                 raise InvalidTokenError(base_error=e, context_msg=f"Failed to unpack input token {e!s}")
 
             if isinstance(in_token, NegTokenInit):
+                if self._complete:
+                    raise InvalidTokenError(
+                        context_msg="Received SPNEGO NegTokenInit but the context is already complete"
+                    )
+
                 mech_list_mic = in_token.mech_list_mic
                 token = in_token.mech_token
 
@@ -225,10 +243,11 @@ class NegotiateProxy(ContextProxy):
                         oid for oid in in_token.mech_types if self._is_same_mech(chosen_mech, oid)
                     )
 
-                    # If the preferred initiator token does not match the preferred acceptor token then the acceptor
-                    # must send the request-mic negState.
-                    preferred_mech = self._preferred_mech_list()[0]
-                    if not self._is_same_mech(preferred_mech, in_token.mech_types[0]):
+                    # RFC 4178 3.2 and 5. The optimistic mechToken is for the initiator's first mech, if another mech
+                    # was chosen it must be discarded and the acceptor must send the request-mic negState so the mech
+                    # list is protected against a downgrade.
+                    if not self._is_same_mech(chosen_mech, in_token.mech_types[0]):
+                        token = None
                         self._mic_required = True
 
             elif isinstance(in_token, NegTokenResp):
@@ -244,11 +263,27 @@ class NegotiateProxy(ContextProxy):
                 # If we have received the supported_mech then we don't need to send our own.
                 if in_token.supported_mech:
                     supported_mech = in_token.supported_mech
-                    self.__chosen_mech = next(
+                    selected_mech = next(
                         (m for m in self._context_list if self._is_same_mech(m, supported_mech)),
-                        GSSMech.from_oid(supported_mech),
+                        None,
                     )
+                    if not selected_mech:
+                        raise InvalidTokenError(
+                            context_msg=f"SPNEGO acceptor selected mech {supported_mech} that was not offered"
+                        )
+
+                    self.__chosen_mech = selected_mech
                     self._mech_sent = True
+
+                    # RFC 4178 5. If the acceptor did not select the initiator's preferred mech then the mechListMIC
+                    # must be exchanged to verify the mech list was not altered to force a weaker mech.
+                    if (
+                        self.usage == "initiate"
+                        and self._mech_list
+                        and not self._is_same_mech(selected_mech, self._mech_list[0])
+                    ):
+                        self._mic_required = True
+                        self._mic_expected = True
 
                 # Raise exception if we are rejected and have no error info (mechToken) that will give us more info.
                 if in_token.neg_state == NegState.reject and not token:
@@ -256,8 +291,10 @@ class NegotiateProxy(ContextProxy):
 
                 if in_token.neg_state == NegState.request_mic:
                     self._mic_required = True
+                    self._mic_expected = True
                 elif in_token.neg_state == NegState.accept_complete:
-                    self._complete = True
+                    # The context is only complete once the response token and mechListMIC have been processed.
+                    self._accept_complete_recv = True
 
             else:
                 # This usually indicates the token is a raw NTLM or Kerberos token, return as is.
@@ -273,6 +310,9 @@ class NegotiateProxy(ContextProxy):
                     )
 
         else:
+            if self._complete:
+                raise InvalidTokenError(context_msg="Received no SPNEGO token but the context is already complete")
+
             self._mech_list = self._rebuild_context_list(
                 channel_bindings=channel_bindings,
             )
@@ -326,6 +366,20 @@ class NegotiateProxy(ContextProxy):
             return out_mic
 
         return None
+
+    def _step_spnego_accept_complete(self) -> None:
+        """Validates the state once the acceptor has stated the negotiation is complete."""
+        if not self._context.complete:
+            raise InvalidTokenError(
+                context_msg="SPNEGO acceptor reported the negotiation is complete but the mech context is not complete"
+            )
+
+        if self._mic_expected and not self._mic_recv:
+            raise BadMICError(
+                context_msg="SPNEGO acceptor reported the negotiation is complete without the required mechListMIC"
+            )
+
+        self._complete = True
 
     def _step_spnego_output(
         self,
@@ -448,51 +502,64 @@ class NegotiateProxy(ContextProxy):
         channel_bindings: typing.Optional[GssChannelBindings] = None,
     ) -> typing.List[str]:
         """Builds a new context list that are available to the client."""
-        available_contexts = self._available_contexts or {}
+        # Contexts provided by new_context() are reused, any other mech the peer offered is created here.
+        available_contexts = dict(self._available_contexts or {})
         last_err = None
 
-        if not available_contexts:
-            context_kwargs: typing.Dict[str, typing.Any] = {
-                "hostname": self._hostname,
-                "service": self._service,
-                "channel_bindings": self.channel_bindings,
-                "context_req": self.context_req,
-            }
-            all_protocols = self._preferred_mech_list()
+        context_kwargs: typing.Dict[str, typing.Any] = {
+            "hostname": self._hostname,
+            "service": self._service,
+            "channel_bindings": self.channel_bindings,
+            "context_req": self.context_req,
+        }
+        preferred_mechs = self._preferred_mech_list()
 
-            for mech in all_protocols:
-                if mech_types and not any(self._is_same_mech(mech, oid) for oid in mech_types):
-                    continue
+        for mech in preferred_mechs:
+            if mech in available_contexts:
+                continue
 
-                protocol = mech.name
-                try:
-                    log.debug(f"Attempting to create {protocol} context when building SPNEGO mech list")
+            if mech_types and not any(self._is_same_mech(mech, oid) for oid in mech_types):
+                continue
 
-                    # Cannot use SSPI's NTLM as we need to reset the crypto state which SSPI does not expose.
-                    options = self.options & ~NegotiateOptions.use_negotiate
-                    if protocol == "ntlm" and "ntlm" in SSPIProxy.available_protocols(options=options):
-                        options |= NegotiateOptions.use_ntlm
+            protocol = mech.name
+            try:
+                log.debug(f"Attempting to create {protocol} context when building SPNEGO mech list")
 
-                    if self.usage == "accept":
-                        context = spnego.server(
-                            credentials=self._credentials,
-                            protocol=protocol,
-                            options=options,
-                            **context_kwargs,
-                        )
-                    else:
-                        context = spnego.client(self._credentials, protocol=protocol, options=options, **context_kwargs)
+                # Cannot use SSPI's NTLM as we need to reset the crypto state which SSPI does not expose.
+                options = self.options & ~NegotiateOptions.use_negotiate
+                if protocol == "ntlm" and "ntlm" in SSPIProxy.available_protocols(options=options):
+                    options |= NegotiateOptions.use_ntlm
 
-                    context._is_wrapped = True
-                    available_contexts[mech] = context
-                except Exception as e:
-                    last_err = e
-                    log.debug("Failed to create context for SPNEGO protocol %s: %s", protocol, str(e))
-                    continue
+                if self.usage == "accept":
+                    context = spnego.server(
+                        credentials=self._credentials,
+                        protocol=protocol,
+                        options=options,
+                        **context_kwargs,
+                    )
+                else:
+                    context = spnego.client(self._credentials, protocol=protocol, options=options, **context_kwargs)
 
+                context._is_wrapped = True
+                available_contexts[mech] = context
+            except Exception as e:
+                last_err = e
+                log.debug("Failed to create context for SPNEGO protocol %s: %s", protocol, str(e))
+                continue
+
+        # Keep the preference order, the first mech is the one used for the optimistic token or selected as the
+        # acceptor.
+        ordered_mechs = [m for m in preferred_mechs if m in available_contexts]
+        ordered_mechs.extend(m for m in available_contexts if m not in ordered_mechs)
+
+        self._all_contexts = {m: available_contexts[m] for m in ordered_mechs}
         self._context_list = {}
         mech_list = []
-        for mech, context in available_contexts.items():
+        for mech in ordered_mechs:
+            if mech_types and not any(self._is_same_mech(mech, oid) for oid in mech_types):
+                continue
+
+            context = available_contexts[mech]
             try:
                 first_token = context.step(channel_bindings=channel_bindings) if self.usage == "initiate" else None
             except Exception as e:

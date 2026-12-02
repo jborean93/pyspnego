@@ -6,6 +6,7 @@ import copy
 import logging
 import sys
 import typing
+import weakref
 
 from spnego._context import (
     IOV,
@@ -64,6 +65,18 @@ except (ImportError, OSError) as e:  # gssapi raises OSError on Windows when MIT
     GSSAPI_IOV_IMP_ERR = str(e)
     HAS_IOV = False
     log.debug("Python gssapi IOV extension not available: %s" % GSSAPI_IOV_IMP_ERR)
+
+if HAS_GSSAPI:
+
+    class _KinitCredentials(gssapi.Credentials):
+        """GSSAPI credential backed by the MEMORY ccache created in _kinit.
+
+        A MEMORY ccache is global to the process and is only freed when it is explicitly destroyed. The base
+        gssapi.Credentials type does not support weak references, this subclass does so a finalizer can destroy the
+        ccache once nothing references the credential anymore. The GSSAPI credential reads from the ccache when it is
+        used so it cannot be destroyed any earlier.
+        """
+
 
 _GSS_C_INQ_SSPI_SESSION_KEY = "1.2.840.113554.1.2.2.5.5"
 
@@ -151,14 +164,13 @@ def _get_gssapi_credential(
                 password = _encode_kerb_password(cred.password)
                 is_keytab = False
 
-            raw_cred = _kinit(
+            return _kinit(
                 to_bytes(username),
                 password,
+                usage,
                 forwardable=forwardable,
                 is_keytab=is_keytab,
             )
-
-            return gssapi.Credentials(base=raw_cred, usage=usage)
 
         else:
             log.debug("Skipping credential %s as it does not support required mech type", cred)
@@ -190,9 +202,10 @@ def _gss_sasl_description(mech: "gssapi.OID") -> typing.Optional[bytes]:
 def _kinit(
     username: bytes,
     password: bytes,
+    usage: str,
     forwardable: typing.Optional[bool] = None,
     is_keytab: bool = False,
-) -> "gssapi.raw.Creds":
+) -> "gssapi.Credentials":
     """Gets a Kerberos credential.
 
     This will get the GSSAPI credential that contains the Kerberos TGT inside
@@ -204,11 +217,13 @@ def _kinit(
     Args:
         username: The username to get the credential for.
         password: The password to use to retrieve the credential.
+        usage: The usage of the GSSAPI credential.
         forwardable: Whether to request a forwardable credential.
         is_keytab: Whether password is a keytab or just a password.
 
     Returns:
-        gssapi.raw.Creds: The GSSAPI credential for the Kerberos mech.
+        gssapi.Credentials: The GSSAPI credential for the Kerberos mech. The MEMORY ccache backing it is destroyed
+        once the credential is no longer referenced.
     """
     ctx = krb5.init_context()
 
@@ -245,10 +260,18 @@ def _kinit(
         cred = krb5.get_init_creds_password(ctx, princ, init_opt, password=password)
 
     mem_ccache = krb5.cc_new_unique(ctx, b"MEMORY")
-    krb5.cc_initialize(ctx, mem_ccache, cred.client)
-    krb5.cc_store_cred(ctx, mem_ccache, cred)
+    try:
+        krb5.cc_initialize(ctx, mem_ccache, cred.client)
+        krb5.cc_store_cred(ctx, mem_ccache, cred)
 
-    return _gss_acquire_cred_from_ccache(mem_ccache, None)
+        gss_cred = _KinitCredentials(base=_gss_acquire_cred_from_ccache(mem_ccache, None), usage=usage)
+    except BaseException:
+        krb5.cc_destroy(ctx, mem_ccache)
+        raise
+
+    weakref.finalize(gss_cred, krb5.cc_destroy, ctx, mem_ccache)
+
+    return gss_cred
 
 
 def _gss_acquire_cred_from_ccache(
