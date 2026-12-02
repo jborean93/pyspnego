@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13.0 - TBD
+## 0.13.0 - 2026-12-03
 
 * Treat an installed GSSAPI provider with a missing native runtime as unavailable, allowing other authentication providers to work.
 * Fix the `pyspnego-parse` console script failing with `TypeError: main() missing 1 required positional argument: 'args'`
