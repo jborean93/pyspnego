@@ -71,6 +71,9 @@ jobs:
           python-arch: arm64
         - os: ubuntu-latest
           gssapi-provider: sspi
+        # setup-python has no 3.9 build for ubuntu-26.04, run it on 24.04 below.
+        - os: ubuntu-latest
+          python-version: 3.9
 
         - os: macOS-latest
           python-arch: x64
@@ -86,6 +89,16 @@ jobs:
         - os: windows-latest
           gssapi-provider: mit
         - os: windows-latest
+          gssapi-provider: heimdal
+
+        include:
+        - os: ubuntu-24.04
+          python-version: 3.9
+          python-arch: x64
+          gssapi-provider: mit
+        - os: ubuntu-24.04
+          python-version: 3.9
+          python-arch: x64
           gssapi-provider: heimdal
 
     steps:
@@ -115,7 +128,15 @@ jobs:
         if [ "$(expr substr $(uname -s) 1 5)" == "MINGW" ]; then
             build_helpers/run-ci.sh
         else
-            sudo -E build_helpers/run-ci.sh
+            # Pass the env explicitly, sudo on newer Ubuntu images ignores -E.
+            sudo env \
+              "PATH=${PATH}" \
+              "pythonLocation=${pythonLocation}" \
+              "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" \
+              "GITHUB_ACTIONS=${GITHUB_ACTIONS}" \
+              "GSSAPI_PROVIDER=${GSSAPI_PROVIDER}" \
+              "PYTEST_ADDOPTS=${PYTEST_ADDOPTS}" \
+              build_helpers/run-ci.sh
         fi
       env:
         GSSAPI_PROVIDER: ${{ matrix.gssapi-provider }}
