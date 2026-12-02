@@ -3,6 +3,16 @@
 ## 0.13.0 - TBD
 
 * Treat an installed GSSAPI provider with a missing native runtime as unavailable, allowing other authentication providers to work.
+* Security fixes for the NTLM acceptor
+  * Fix authentication bypass where an `AUTHENTICATE` message with only an LM response and `NTLMSSP_NEGOTIATE_EXTENDED_SESSIONSECURITY` was accepted without knowledge of the password
+    * With extended session security the LM response contains no password derived data, an NT response is now required
+  * Reject an `AUTHENTICATE` message whose `MsvAvFlags` state a MIC is present but has been modified to remove the MIC
+  * When the acceptor has channel bindings, reject NTLMv1 responses as they cannot provide channel bindings
+  * Use constant time comparisons for the NT/LM responses, MIC, and message signatures
+* The NTLM initiator now only uses the flags it requested from the `CHALLENGE` message
+* The NTLM initiator now fails if the acceptor does not negotiate 128-bit encryption, matching the Windows default for the `Minimum session security for NTLM SSP based clients` policy
+  * Set the env var `NTLM_ALLOW_WEAK_KEYS=1` to allow 40 or 56-bit keys with legacy acceptors
+  * This env var is temporary and will be removed in a future version once it is known whether it is needed in real world scenarios, please open an issue if you need to set it
 
 ## 0.12.4 - 2026-10-06
 
