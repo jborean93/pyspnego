@@ -46,6 +46,19 @@ def test_parse_with_file(capsys):
     assert actual["Data"] is not None
 
 
+def test_parse_with_sys_argv(capsys, monkeypatch):
+    # The pyspnego-parse console script calls main() without any arguments.
+    token = base64.b16encode(get_data("ntlm_negotiate")).decode()
+    monkeypatch.setattr("sys.argv", ["pyspnego-parse", "--token", token])
+    entrypoint.main()
+    actual_out = capsys.readouterr()
+
+    assert actual_out.err == ""
+    actual = json.loads(actual_out.out)
+
+    assert actual["MessageType"] == "NEGOTIATE_MESSAGE (1)"
+
+
 def test_parse_with_file_missing():
     with pytest.raises(ValueError, match="Cannot find file at path"):
         entrypoint.main(["--file", "missing"])
