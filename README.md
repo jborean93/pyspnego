@@ -47,6 +47,9 @@ apt-get install gcc python3-dev libkrb5-dev
 # Centos/RHEL/Fedora
 dnf install gcc python-devel krb5-devel
 
+# SLES/openSUSE
+zypper install gcc python3-devel krb5-devel
+
 # Arch Linux
 pacman -S gcc krb5
 ```
