@@ -228,7 +228,14 @@ class _NTLMMessageMeta(type):
         **kwargs: typing.Any,
     ) -> "_NTLMMessageMeta":
         if "_b_data" in kwargs:
-            message_type = struct.unpack("<I", kwargs["_b_data"][8:12])[0]
+            b_data = kwargs["_b_data"]
+            if len(b_data) < 12:
+                raise ValueError("Invalid NTLM message length, cannot get the message type")
+
+            message_type = struct.unpack("<I", b_data[8:12])[0]
+            if message_type not in cls.__registry:
+                raise ValueError(f"Unknown NTLM message type {message_type}")
+
             new_cls = cls.__registry[message_type]
 
         else:
