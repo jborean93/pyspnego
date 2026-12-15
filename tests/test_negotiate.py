@@ -3,6 +3,7 @@
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
 import socket
+import struct
 import typing
 
 import pytest
@@ -31,6 +32,45 @@ def test_token_invalid_input(ntlm_cred):
     c.step()
     with pytest.raises(InvalidTokenError, match="Failed to unpack input token"):
         c.step(b"\x00")
+
+
+def test_token_invalid_spnego_asn1(ntlm_cred):
+    # A NegTokenResp with an empty ENUMERATED negState fails to unpack the token
+    c = spnego.client(ntlm_cred[0], ntlm_cred[1], options=spnego.NegotiateOptions.use_negotiate)
+
+    c.step()
+    with pytest.raises(InvalidTokenError, match="Failed to unpack input token"):
+        c.step(bytes.fromhex("a1083006a0020a00"))
+
+
+def test_token_invalid_ntlm_message_type(ntlm_cred):
+    # An NTLM token with an unknown message type fails to unpack the token
+    s = spnego.server(options=spnego.NegotiateOptions.use_negotiate)
+
+    with pytest.raises(InvalidTokenError, match="Failed to unpack input token"):
+        s.step(b"NTLMSSP\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00")
+
+
+def test_token_invalid_ntlm_challenge(ntlm_cred):
+    # A CHALLENGE_MESSAGE with a malformed AV_PAIR (odd length utf-16 value) fails to unpack the token
+    c = spnego.client(ntlm_cred[0], ntlm_cred[1], options=spnego.NegotiateOptions.use_negotiate)
+
+    c.step()
+    challenge = (
+        b"NTLMSSP\x00"
+        + struct.pack("<I", 2)
+        + struct.pack("<HHI", 0, 0, 48)
+        + struct.pack("<I", 0x2800B207)
+        + b"\xAA" * 8
+        + b"\x00" * 8
+        + struct.pack("<HHI", 7, 7, 56)
+        + struct.pack("<HH", 1, 3)
+        + b"ABC"
+        + struct.pack("<HH", 0, 0)
+        + b"\x00" * 8
+    )
+    with pytest.raises(InvalidTokenError, match="Failed to unpack input token"):
+        c.step(challenge)
 
 
 def test_token_no_common_mechs(ntlm_cred):

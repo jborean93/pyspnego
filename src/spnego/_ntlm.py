@@ -6,6 +6,7 @@ import hmac
 import logging
 import os
 import socket
+import struct
 import typing
 
 from spnego._context import (
@@ -395,10 +396,18 @@ class NTLMProxy(ContextProxy):
         if not self._is_wrapped:
             log.debug("NTLM step input: %s", base64.b64encode(in_token or b"").decode())
 
-        out_token = getattr(self, "_step_%s" % self.usage)(
-            in_token=in_token,
-            channel_bindings=channel_bindings,
-        )
+        try:
+            out_token = getattr(self, "_step_%s" % self.usage)(
+                in_token=in_token,
+                channel_bindings=channel_bindings,
+            )
+        except (struct.error, ValueError, IndexError, KeyError) as unpack_err:
+            # Any failure to unpack/parse the peer supplied token is raised as an InvalidTokenError rather than
+            # leaking the raw parser exception (struct.error, ValueError, IndexError, KeyError, ...).
+            raise InvalidTokenError(
+                base_error=unpack_err,
+                context_msg=f"Failed to unpack input token {unpack_err!s}",
+            ) from unpack_err
 
         if not self._is_wrapped:
             log.debug("NTLM step output: %s", base64.b64encode(out_token or b"").decode())

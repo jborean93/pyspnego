@@ -314,6 +314,16 @@ def test_negotiate_invalid_size():
         messages.Negotiate.unpack(b"NTLMSSP\x00\x01\x00\x00\x00")
 
 
+def test_message_unpack_unknown_type():
+    with pytest.raises(ValueError, match="Unknown NTLM message type 4"):
+        messages.NTLMMessage.unpack(b"NTLMSSP\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00")
+
+
+def test_message_unpack_short_header():
+    with pytest.raises(ValueError, match="Invalid NTLM message length, cannot get the message type"):
+        messages.NTLMMessage.unpack(b"NTLMSSP\x00\x01\x00")
+
+
 def test_negotiate_unpack_invalid_msg():
     with pytest.raises(ValueError, match="Input message was not a NTLM Negotiate message"):
         messages.Negotiate.unpack(

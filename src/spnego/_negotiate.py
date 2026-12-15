@@ -205,7 +205,7 @@ class NegotiateProxy(ContextProxy):
         if in_token:
             try:
                 in_token = unpack_token(in_token)
-            except struct.error as e:
+            except (struct.error, ValueError, IndexError) as e:
                 raise InvalidTokenError(base_error=e, context_msg=f"Failed to unpack input token {e!s}")
 
             if isinstance(in_token, NegTokenInit):

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.13.1 - TBD
+
+* Ensure malformed SPNEGO and NTLM tokens are raised as `InvalidTokenError` rather than a raw parser exception (`struct.error`, `ValueError`, `IndexError`, `KeyError`)
+
 ## 0.13.0 - 2026-12-03
 
 * Treat an installed GSSAPI provider with a missing native runtime as unavailable, allowing other authentication providers to work.
