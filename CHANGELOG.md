@@ -3,6 +3,8 @@
 ## 0.13.1 - TBD
 
 * Ensure malformed SPNEGO and NTLM tokens are raised as `InvalidTokenError` rather than a raw parser exception (`struct.error`, `ValueError`, `IndexError`, `KeyError`)
+* Raise `NoCredentialError` rather than a raw `ValueError` when the `NTLM_USER_FILE` credential store contains an invalid hash or is not valid UTF-8
+  * This ensures a malformed acceptor credential store is not reported as an `InvalidTokenError` from the peer
 
 ## 0.13.0 - 2026-12-03
 
