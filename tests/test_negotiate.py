@@ -61,7 +61,7 @@ def test_token_invalid_ntlm_challenge(ntlm_cred):
         + struct.pack("<I", 2)
         + struct.pack("<HHI", 0, 0, 48)
         + struct.pack("<I", 0x2800B207)
-        + b"\xAA" * 8
+        + b"\xaa" * 8
         + b"\x00" * 8
         + struct.pack("<HHI", 7, 7, 56)
         + struct.pack("<HH", 1, 3)

@@ -64,6 +64,7 @@ from spnego.exceptions import (
     InvalidTokenError,
     NegotiateOptions,
     NoContextError,
+    NoCredentialError,
     OperationNotAvailableError,
     SpnegoError,
     UnsupportedQop,
@@ -233,7 +234,15 @@ class _NTLMCredential:
                 domain, username = split_username(credential.username)
 
             self._store = _get_credential_file()
-            self.domain, self.username, self.lm_hash, self.nt_hash = _get_credential(self._store, domain, username)
+            try:
+                self.domain, self.username, self.lm_hash, self.nt_hash = _get_credential(self._store, domain, username)
+            except ValueError as e:
+                # A malformed store (invalid hash or non UTF-8 content) is a local configuration problem. Raise it
+                # as a SpnegoError so callers, like the acceptor step, don't report it as an invalid peer token.
+                raise NoCredentialError(
+                    base_error=e,
+                    context_msg=f"Failed to read NTLM_USER_FILE credential store '{self._store}': {e!s}",
+                ) from e
 
 
 class NTLMProxy(ContextProxy):

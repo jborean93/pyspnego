@@ -1186,3 +1186,33 @@ def test_ntlm_iov_unwrapping_as_stream(ntlm_cred):
     assert res4.qop == 0
     assert len(res4.buffers) == 2
     assert res4.buffers[1].data == b"data"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"DOMAIN\\user:1000:" + b"Z" * 32 + b":" + b"Z" * 32 + b":[U]:LCT-1589398321", id="invalid-hash"),
+        pytest.param(b"DOMAIN\\user:\xff\xfe:Password01", id="invalid-utf8"),
+    ],
+)
+def test_ntlm_accept_malformed_credential_store(content, tmpdir, monkeypatch):
+    # A malformed acceptor credential store is a local config fault and should not be reported as an invalid token
+    # from the peer.
+    tmp_creds = os.path.join(to_text(tmpdir), "malformed.creds")
+    monkeypatch.setenv("NTLM_USER_FILE", tmp_creds)
+    with open(tmp_creds, mode="wb") as fd:
+        fd.write(content)
+
+    c = spnego.client("DOMAIN\\user", "Password01", options=spnego.NegotiateOptions.use_ntlm, protocol="ntlm")
+    s = spnego.server(options=spnego.NegotiateOptions.use_ntlm, protocol="ntlm")
+
+    s_challenge = s.step(c.step())
+    c_auth = c.step(s_challenge)
+
+    with pytest.raises(
+        spnego.exceptions.NoCredentialError, match="Failed to read NTLM_USER_FILE credential store"
+    ) as exc:
+        s.step(c_auth)
+
+    assert not isinstance(exc.value, InvalidTokenError)
+    assert not s.complete
